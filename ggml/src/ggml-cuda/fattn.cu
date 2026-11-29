@@ -487,9 +487,43 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
     }
 }
 
+// The MMA kernel reads a q8_0 K/V cache directly, without an F16 copy, for D=512 with 8 Q heads per tile.
+// Set GGML_CUDA_FA_NO_NATIVE_Q8_0 to use the F16 copy instead.
+static bool ggml_cuda_flash_attn_ext_mma_f16_native_q8_0(const int cc, const ggml_tensor * dst) {
+    if constexpr (!GGML_CUDA_FA_Q8_0_Q8_0) {
+        GGML_UNUSED_VARS(cc, dst);
+        return false;
+    }
+
+    static const bool disabled = getenv("GGML_CUDA_FA_NO_NATIVE_Q8_0") != nullptr;
+
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    return !disabled && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) &&
+        K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && Q->ne[0] == 512 && V->ne[0] == 512 &&
+        ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == 8;
+}
+
+template <bool compiled>
+static bool ggml_cuda_flash_attn_ext_mma_f16_try_native_q8_0(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if constexpr (compiled) {
+        if (ggml_cuda_flash_attn_ext_mma_f16_native_q8_0(ggml_cuda_info().devices[ggml_cuda_get_device()].cc, dst)) {
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<512, 512, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);            return true;
+        }
+    }
+    GGML_UNUSED_VARS(ctx, dst);
+    return false;
+}
+
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
+
+    if (ggml_cuda_flash_attn_ext_mma_f16_try_native_q8_0<GGML_CUDA_FA_Q8_0_Q8_0>(ctx, dst)) {
+        return;
+    }
 
     if constexpr (GGML_CUDA_FA_F16_F16) {
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
@@ -900,10 +934,14 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE:
-        case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
             need_f16_V = true;
             break;
+        case BEST_FATTN_KERNEL_MMA_F16: {
+            const bool native = ggml_cuda_flash_attn_ext_mma_f16_native_q8_0(ggml_cuda_info().devices[device].cc, dst);
+            need_f16_K = !native;
+            need_f16_V = !native;
+        } break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;

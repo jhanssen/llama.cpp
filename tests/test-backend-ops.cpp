@@ -15237,6 +15237,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // D=512 with a q8_0 K/V cache, read directly by the CUDA MMA kernel (Gemma 4)
+    for (int nr2 : { 6, 8, 16, }) {
+        for (int nh : { 1, 4, }) {
+            for (int kv : { 512, 4096, }) {
+                for (int nb : { 1, 2, 3, 4, 8, 13, 64, 512, }) {
+                    for (bool sinks : { false, true, }) {
+                        test_cases.emplace_back(new test_flash_attn_ext(512, 512, nh, {nr2, 1}, kv, nb, true, sinks, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+                    }
+                }
+            }
+        }
+    }
+
     for (int hsk : { 40, 64, 72, 80, 96, 128, 192, 256, 320, 512, 576 }) {
         for (int hsv : { 40, 64, 72, 80, 96, 128, 192, 256, 512 }) {
             if (hsk != 96 && hsk != 192 && hsk != 320 && hsk != 576 && hsk != hsv) continue;

@@ -928,6 +928,99 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     }
 };
 
+// q8_0 rows are converted to half2 on the way to shared memory, so the tile load is always synchronous.
+// Each thread converts chunks of 8 values, all loads of a thread are issued before its stores.
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, block_q8_0, half2> {
+    static __device__ __forceinline__ void load(
+            const block_q8_0 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+        constexpr int cpy_ne           = 4; // half2 per 16 byte chunk in shared memory
+        constexpr int chunks_per_block = QK8_0 / (2*cpy_ne);
+        constexpr int chunks_per_row   = J / (2*cpy_ne); // upper bound, D2 may be smaller
+        constexpr int nthreads         = nwarps*warp_size;
+        constexpr int nchunks          = I*chunks_per_row;
+        constexpr int nchunks_thread   = (nchunks + nthreads - 1) / nthreads;
+
+        static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
+        static_assert(J % (2*QK8_0) == 0, "bad J");
+        GGML_UNUSED(indices);
+
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+
+        half   d[nchunks_thread];
+        int8_t qs[nchunks_thread][2*cpy_ne];
+
+#pragma unroll
+        for (int l = 0; l < nchunks_thread; ++l) {
+            const int ic = l*nthreads + tid;
+            const int i  = ic / chunks_per_row;
+            const int k  = ic % chunks_per_row;
+
+            d[l] = 0.0f;
+#pragma unroll
+            for (int m = 0; m < 2*cpy_ne; ++m) {
+                qs[l][m] = 0;
+            }
+            if ((nchunks % nthreads != 0 && ic >= nchunks) || k*cpy_ne >= D2) {
+                continue;
+            }
+
+            int64_t i_KV;
+            if constexpr (use_sparse) {
+                const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
+                if (index < 0) {
+                    continue;
+                }
+                i_KV = index;
+            } else {
+                if (oob_check && i >= i_sup) {
+                    continue;
+                }
+                if constexpr (KV_indirection) {
+                    i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                } else {
+                    i_KV = k_VKQ_0 + i;
+                }
+            }
+
+            const block_q8_0 * x = KV + i_KV*stride_KV + k/chunks_per_block;
+            d[l] = x->d;
+            ggml_cuda_memcpy_1<2*cpy_ne, 2>(qs[l], x->qs + (k % chunks_per_block)*(2*cpy_ne));
+        }
+
+#pragma unroll
+        for (int l = 0; l < nchunks_thread; ++l) {
+            const int ic = l*nthreads + tid;
+            const int i  = ic / chunks_per_row;
+            const int k  = ic % chunks_per_row;
+
+            if ((nchunks % nthreads != 0 && ic >= nchunks) || k*cpy_ne >= D2) {
+                continue;
+            }
+
+            __align__(16) half2 tmp[cpy_ne];
+#ifdef FP16_AVAILABLE
+            const half2 d2 = __half2half2(d[l]);
+#pragma unroll
+            for (int m = 0; m < cpy_ne; ++m) {
+                tmp[m] = d2 * make_half2(qs[l][2*m + 0], qs[l][2*m + 1]);
+            }
+#else
+            NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+
+            half2 * dst;
+            if constexpr (use_swizzle) {
+                dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i*stride_tile + k*cpy_ne, i);
+            } else {
+                dst = tile_KV + i*stride_tile + k*cpy_ne;
+            }
+            ggml_cuda_memcpy_1<sizeof(tmp)>(dst, tmp);
+        }
+    }
+};
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
 static __device__ __forceinline__ void flash_attn_load_tile(
         const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
@@ -941,8 +1034,20 @@ template <ggml_type type>
 static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     if constexpr (type == GGML_TYPE_F16) {
         return half2{};
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        return block_q8_0{};
     } else {
         static_assert(type == -1, "bad type");
+    }
+}
+
+// Advances a K/V row pointer by k2 half2 values, k2 must be a multiple of the block size for quantized types.
+template <typename T>
+static __device__ __forceinline__ const T * flash_attn_kv_offset_h2(const T * ptr, const int k2) {
+    if constexpr (std::is_same_v<T, block_q8_0>) {
+        return ptr + k2/(QK8_0/2);
+    } else {
+        return ptr + k2;
     }
 }
 
