@@ -675,3 +675,293 @@ kernel void kernel_flash_attn_ext_vec(
 #undef NS10
 #undef NS20
 }
+
+// single query row with GQA: a threadgroup handles the (up to 16) query heads that share a KV head, as the rows of
+// 8x8 simdgroup matrix products. the K/V chunks are dequantized into threadgroup memory once for all of these heads,
+// instead of being read once per head
+template<
+    typename kd4_t,
+    short nl_k,
+    void (*deq_k_t4)(device const kd4_t *, short, thread half4 &),
+    typename vd4_t,
+    short nl_v,
+    void (*deq_v_t4)(device const vd4_t *, short, thread half4 &),
+    short DK,
+    short DV>
+kernel void kernel_flash_attn_ext_vec_gqa(
+        constant ggml_metal_kargs_flash_attn_ext_vec & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * mask,
+        device const char * sinks,
+        device const char * pad,
+        device       char * dst,
+        device const char * idx,
+        threadgroup  half * shmem_f16 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
+#define NWG (FC_flash_attn_ext_vec_nwg)
+
+    constexpr short NW  = N_SIMDWIDTH;
+    constexpr short NSG = 4;
+    constexpr short NT  = NSG*NW;
+    constexpr short C   = 32;   // cache rows per chunk
+    constexpr short H   = 16;   // query heads per threadgroup (rows), padded
+    constexpr short HR  = H/NSG; // softmax rows per simdgroup
+    constexpr short DK4 = DK/4;
+    constexpr short DV4 = DV/4;
+    constexpr short RT  = 2*(C/8)/NSG; // row tiles per simdgroup (score and output)
+    constexpr short NCG = C/8;         // column groups: score tile column / output column group of a simdgroup
+    constexpr short NVT = DV/8/NCG;    // output column tiles per simdgroup
+
+    static_assert(NSG == C/8, "one score column tile per simdgroup");
+    static_assert(C == NW, "one lane per cache row in the softmax");
+
+    const short G = args.ne02/args.ne_12_2;
+
+    const short tiitg = sgitg*NW + tiisg;
+
+    const int iwg  = tgpig[2]%NWG;
+    const int iq3  = tgpig[2]/NWG;
+    const int ikv2 = tgpig[1];
+    const int ikv3 = iq3/(args.ne03/args.ne_12_3);
+
+    threadgroup half  * sq = shmem_f16;            // [H, DK]
+    threadgroup half  * sk = sq + H*DK;            // [C, DK]
+    threadgroup half  * sv = sk + C*DK;            // [C, DV]
+    threadgroup float * ss = (threadgroup float *) (sv + C*DV); // [H, C] scores, then probabilities
+    threadgroup float * sd = ss + H*C;             // [2, 8, 8] diagonal row scales
+    threadgroup float * so = (threadgroup float *) sk; // [H, DV] final output, reuses sk/sv
+
+    threadgroup half4 * sk4 = (threadgroup half4 *) sk;
+    threadgroup half4 * sv4 = (threadgroup half4 *) sv;
+
+    k += ikv2*args.nb12 + ikv3*args.nb13;
+    v += ikv2*args.nb22 + ikv3*args.nb23;
+
+    for (short i = tiitg; i < H*DK4; i += NT) {
+        const short j = i/DK4;
+        float4 q4 = 0.0f;
+        if (j < G) {
+            q4 = ((device const float4 *) (q + (ikv2*G + j)*args.nb02 + iq3*args.nb03))[i%DK4]*args.scale;
+        }
+        ((threadgroup half4 *) sq)[i] = (half4) q4;
+    }
+
+    for (short i = tiitg; i < 2*64; i += NT) {
+        sd[i] = 0.0f;
+    }
+
+    device const half * pm = (device const half *) (mask + (iq3%args.ne33)*args.nb33);
+
+    float M[HR];
+    float S[HR];
+    FOR_UNROLL (short jj = 0; jj < HR; ++jj) {
+        M[jj] = -FLT_MAX/2;
+        S[jj] = 0.0f;
+    }
+
+    // simdgroup sgitg handles the row tiles [r0, r0 + RT) and the column group cg
+    const short r0 = (sgitg/NCG)*RT;
+    const short cg = sgitg%NCG;
+
+    simdgroup_float8x8 lo[RT][NVT];
+    FOR_UNROLL (short r = 0; r < RT; ++r) {
+        FOR_UNROLL (short t = 0; t < NVT; ++t) {
+            lo[r][t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+    }
+
+    constexpr short UE  = 8;
+    constexpr short NUK = C*DK4/UE;
+    constexpr short NU  = C*(DK4 + DV4)/UE;
+    constexpr short MU  = (NU + NT - 1)/NT;
+
+    half4 ru[MU][UE];
+
+    auto load_units = [&](int ic) {
+        FOR_UNROLL (short m = 0; m < MU; ++m) {
+            const short u = tiitg + m*NT;
+            if (u < NU) {
+                if (u < NUK) {
+                    const short r  = u/(DK4/UE);
+                    const short c0 = (u%(DK4/UE))*UE;
+                    device const kd4_t * pk = (device const kd4_t *) (k + (uint64_t) (ic + r)*args.nb11);
+                    FOR_UNROLL (short e = 0; e < UE; ++e) {
+                        deq_k_t4(pk + (c0 + e)/nl_k, (c0 + e)%nl_k, ru[m][e]);
+                    }
+                } else {
+                    const short r  = (u - NUK)/(DV4/UE);
+                    const short c0 = ((u - NUK)%(DV4/UE))*UE;
+                    device const vd4_t * pv = (device const vd4_t *) (v + (uint64_t) (ic + r)*args.nb21);
+                    FOR_UNROLL (short e = 0; e < UE; ++e) {
+                        deq_v_t4(pv + (c0 + e)/nl_v, (c0 + e)%nl_v, ru[m][e]);
+                    }
+                }
+            }
+        }
+    };
+
+    auto store_units = [&]() {
+        FOR_UNROLL (short m = 0; m < MU; ++m) {
+            const short u = tiitg + m*NT;
+            if (u < NU) {
+                if (u < NUK) {
+                    const short r  = u/(DK4/UE);
+                    const short c0 = (u%(DK4/UE))*UE;
+                    FOR_UNROLL (short e = 0; e < UE; ++e) {
+                        sk4[r*DK4 + c0 + e] = ru[m][e];
+                    }
+                } else {
+                    const short r  = (u - NUK)/(DV4/UE);
+                    const short c0 = ((u - NUK)%(DV4/UE))*UE;
+                    FOR_UNROLL (short e = 0; e < UE; ++e) {
+                        sv4[r*DV4 + c0 + e] = ru[m][e];
+                    }
+                }
+            }
+        }
+    };
+
+    if (iwg*C < args.ne11) {
+        load_units(iwg*C);
+    }
+
+    for (int ic = iwg*C; ic < args.ne11; ic += NWG*C) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        store_units();
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (ic + NWG*C < args.ne11) {
+            load_units(ic + NWG*C);
+        }
+
+        // S = Q*K^T: simdgroup sgitg computes the score tiles (r0 + r, cg)
+        {
+            simdgroup_float8x8 ms[RT];
+            FOR_UNROLL (short r = 0; r < RT; ++r) {
+                ms[r] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            }
+
+            FOR_UNROLL (short i = 0; i < DK/8; ++i) {
+                simdgroup_half8x8 mk;
+                simdgroup_load(mk, sk + 8*cg*DK + 8*i, DK, 0, true);
+
+                FOR_UNROLL (short r = 0; r < RT; ++r) {
+                    simdgroup_half8x8 mq;
+                    simdgroup_load(mq, sq + (r0 + r)*8*DK + 8*i, DK);
+                    simdgroup_multiply_accumulate(ms[r], mq, mk, ms[r]);
+                }
+            }
+
+            FOR_UNROLL (short r = 0; r < RT; ++r) {
+                simdgroup_store(ms[r], ss + (r0 + r)*8*C + 8*cg, C, 0, false);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // online softmax: simdgroup sgitg handles rows [HR*sgitg, HR*sgitg + HR), lane = cache row
+        {
+            const float mv = FC_flash_attn_ext_vec_has_mask ? (float) pm[ic + tiisg] : 0.0f;
+
+            FOR_UNROLL (short jj = 0; jj < HR; ++jj) {
+                const short j = HR*sgitg + jj;
+
+                const float s = ss[j*C + tiisg] + mv;
+
+                const float m  = simd_max(max(M[jj], s));
+                const float ms = exp(M[jj] - m);
+                const float p  = exp(s - m);
+
+                S[jj] = S[jj]*ms + simd_sum(p);
+                M[jj] = m;
+
+                ss[j*C + tiisg] = p;
+
+                if (tiisg == 0) {
+                    sd[(j/8)*64 + (j%8)*9] = ms;
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // O = diag(ms)*O + P*V: simdgroup sgitg owns the output tiles (r0 + r, NVT*cg + t)
+        {
+            FOR_UNROLL (short r = 0; r < RT; ++r) {
+                simdgroup_float8x8 md;
+                simdgroup_load(md, sd + (r0 + r)*64, 8);
+
+                FOR_UNROLL (short t = 0; t < NVT; ++t) {
+                    simdgroup_multiply(lo[r][t], md, lo[r][t]);
+                }
+            }
+
+            FOR_UNROLL (short kk = 0; kk < C/8; ++kk) {
+                simdgroup_float8x8 mp[RT];
+                FOR_UNROLL (short r = 0; r < RT; ++r) {
+                    simdgroup_load(mp[r], ss + (r0 + r)*8*C + 8*kk, C);
+                }
+
+                FOR_UNROLL (short t = 0; t < NVT; ++t) {
+                    simdgroup_half8x8 mv;
+                    simdgroup_load(mv, sv + 8*kk*DV + 8*(NVT*cg + t), DV);
+
+                    FOR_UNROLL (short r = 0; r < RT; ++r) {
+                        simdgroup_multiply_accumulate(lo[r][t], mp[r], mv, lo[r][t]);
+                    }
+                }
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL (short r = 0; r < RT; ++r) {
+        FOR_UNROLL (short t = 0; t < NVT; ++t) {
+            simdgroup_store(lo[r][t], so + (r0 + r)*8*DV + 8*(NVT*cg + t), DV, 0, false);
+        }
+    }
+
+    // S and M of the rows, after the output in so
+    threadgroup float * ssm = so + H*DV;
+    if (tiisg == 0) {
+        FOR_UNROLL (short jj = 0; jj < HR; ++jj) {
+            ssm[2*(HR*sgitg + jj) + 0] = S[jj];
+            ssm[2*(HR*sgitg + jj) + 1] = M[jj];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // same output layout as kernel_flash_attn_ext_vec, so that the results are reduced by kernel_flash_attn_ext_vec_reduce
+    const int64_t nrows = args.ne3*args.ne2*args.ne1;
+
+    device float4 * dst4 = (device float4 *) dst;
+    device float  * dst1 = (device float  *) dst + nrows*DV*NWG;
+
+    threadgroup const float4 * so4 = (threadgroup const float4 *) so;
+
+    for (short j = sgitg; j < G; j += NSG) {
+        const int64_t rid = iq3*args.ne2*args.ne1 + ikv2*G + j;
+
+        const float Sj   = ssm[2*j + 0];
+        const float Sval = NWG == 1 ? (Sj == 0.0f ? 0.0f : 1.0f/Sj) : 1.0f;
+
+        for (short i = tiisg; i < DV4; i += NW) {
+            dst4[rid*DV4*NWG + NWG*i + iwg] = so4[j*DV4 + i]*Sval;
+        }
+
+        if (NWG > 1 && tiisg == 0) {
+            dst1[rid*(2*NWG) + 2*iwg + 0] = Sj;
+            dst1[rid*(2*NWG) + 2*iwg + 1] = ssm[2*j + 1];
+        }
+    }
+
+#undef NWG
+}

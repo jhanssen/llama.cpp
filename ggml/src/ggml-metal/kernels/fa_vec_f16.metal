@@ -196,3 +196,6 @@ template [[host_name("kernel_flash_attn_ext_vec_bf16_dk576_dv512_q4_ne4")]] kern
 #undef FA_TYPES_BF
 #undef FA_TYPES_F32
 
+typedef decltype(kernel_flash_attn_ext_vec_gqa<half4, 1, dequantize_f16_t4, half4, 1, dequantize_f16_t4, 128, 128>) flash_attn_ext_vec_gqa_t;
+
+template [[host_name("kernel_flash_attn_ext_vec_gqa_f16_dk128_dv128")]] kernel flash_attn_ext_vec_gqa_t kernel_flash_attn_ext_vec_gqa<half4, 1, dequantize_f16_t4, half4, 1, dequantize_f16_t4, 128, 128>;
