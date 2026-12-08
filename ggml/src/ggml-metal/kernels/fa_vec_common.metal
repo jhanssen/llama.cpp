@@ -14,6 +14,7 @@ constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+constant int32_t FC_flash_attn_ext_vec_nh         [[function_constant(FC_FLASH_ATTN_EXT_VEC + 24)]];
 template<
     typename q_t,   // query types in shared memory
     typename k_t,   // key types in shared memory
@@ -676,9 +677,9 @@ kernel void kernel_flash_attn_ext_vec(
 #undef NS20
 }
 
-// single query row with GQA: a threadgroup handles the (up to 16) query heads that share a KV head, as the rows of
-// 8x8 simdgroup matrix products. the K/V chunks are dequantized into threadgroup memory once for all of these heads,
-// instead of being read once per head
+// few query rows with GQA: the rows of the 8x8 simdgroup matrix products of a threadgroup are the (up to 16)
+// pairs of the ne01 query rows and NH query heads that share a KV head. the K/V chunks are dequantized into
+// threadgroup memory once for all of these rows
 template<
     typename kd4_t,
     short nl_k,
@@ -719,13 +720,15 @@ kernel void kernel_flash_attn_ext_vec_gqa(
     static_assert(NSG == C/8, "one score column tile per simdgroup");
     static_assert(C == NW, "one lane per cache row in the softmax");
 
-    const short G = args.ne02/args.ne_12_2;
+    const short NH = FC_flash_attn_ext_vec_nh; // heads per threadgroup
+    const short NR = args.ne01*NH;             // used rows, row j is (query row j/NH, head j%NH)
 
     const short tiitg = sgitg*NW + tiisg;
 
     const int iwg  = tgpig[2]%NWG;
     const int iq3  = tgpig[2]/NWG;
-    const int ikv2 = tgpig[1];
+    const int ih0  = tgpig[1]*NH; // first head
+    const int ikv2 = ih0/(args.ne02/args.ne_12_2);
     const int ikv3 = iq3/(args.ne03/args.ne_12_3);
 
     threadgroup half  * sq = shmem_f16;            // [H, DK]
@@ -744,8 +747,8 @@ kernel void kernel_flash_attn_ext_vec_gqa(
     for (short i = tiitg; i < H*DK4; i += NT) {
         const short j = i/DK4;
         float4 q4 = 0.0f;
-        if (j < G) {
-            q4 = ((device const float4 *) (q + (ikv2*G + j)*args.nb02 + iq3*args.nb03))[i%DK4]*args.scale;
+        if (j < NR) {
+            q4 = ((device const float4 *) (q + (j/NH)*args.nb01 + (ih0 + j%NH)*args.nb02 + iq3*args.nb03))[i%DK4]*args.scale;
         }
         ((threadgroup half4 *) sq)[i] = (half4) q4;
     }
@@ -867,10 +870,13 @@ kernel void kernel_flash_attn_ext_vec_gqa(
 
         // online softmax: simdgroup sgitg handles rows [HR*sgitg, HR*sgitg + HR), lane = cache row
         {
-            const float mv = FC_flash_attn_ext_vec_has_mask ? (float) pm[ic + tiisg] : 0.0f;
-
             FOR_UNROLL (short jj = 0; jj < HR; ++jj) {
                 const short j = HR*sgitg + jj;
+
+                // the unused rows read the mask of query row 0
+                const short iq1 = j < NR ? j/NH : 0;
+
+                const float mv = FC_flash_attn_ext_vec_has_mask ? (float) pm[iq1*(args.nb31/sizeof(half)) + ic + tiisg] : 0.0f;
 
                 const float s = ss[j*C + tiisg] + mv;
 
@@ -947,8 +953,8 @@ kernel void kernel_flash_attn_ext_vec_gqa(
 
     threadgroup const float4 * so4 = (threadgroup const float4 *) so;
 
-    for (short j = sgitg; j < G; j += NSG) {
-        const int64_t rid = iq3*args.ne2*args.ne1 + ikv2*G + j;
+    for (short j = sgitg; j < NR; j += NSG) {
+        const int64_t rid = iq3*args.ne2*args.ne1 + (j/NH)*args.ne1 + ih0 + j%NH;
 
         const float Sj   = ssm[2*j + 0];
         const float Sval = NWG == 1 ? (Sj == 0.0f ? 0.0f : 1.0f/Sj) : 1.0f;

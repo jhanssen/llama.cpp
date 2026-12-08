@@ -3330,8 +3330,9 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
 static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op);
 static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op);
 
-// single query row with GQA: the query heads of a KV head share the K/V reads (kernel_flash_attn_ext_vec_gqa)
-static bool ggml_metal_op_flash_attn_ext_use_vec_gqa(const ggml_tensor * op) {
+// few query rows with GQA: the query heads of a KV head share the K/V reads (kernel_flash_attn_ext_vec_gqa)
+// returns the number of heads per threadgroup, or 0 if the kernel is not used
+static int ggml_metal_op_flash_attn_ext_vec_gqa_nh(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     const ggml_tensor * q    = op->src[0];
@@ -3341,7 +3342,7 @@ static bool ggml_metal_op_flash_attn_ext_use_vec_gqa(const ggml_tensor * op) {
 
     // no sinks, K/V row lists or sparse index lists
     if (op->src[4] || op->src[5] || ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) != 0) {
-        return false;
+        return 0;
     }
 
     float max_bias;
@@ -3351,26 +3352,38 @@ static bool ggml_metal_op_flash_attn_ext_use_vec_gqa(const ggml_tensor * op) {
     memcpy(&logit_softcap, ((const int32_t *) op->op_params) + 2, sizeof(float));
 
     if (max_bias != 0.0f || logit_softcap != 0.0f) {
-        return false;
+        return 0;
     }
 
-    if (q->ne[1] != 1 || q->ne[0] != 128 || v->ne[0] != 128) {
-        return false;
+    // decode and speculative decoding (up to 4 query rows)
+    if (q->ne[1] > 4 || q->ne[0] != 128 || v->ne[0] != 128 || q->ne[2] % k->ne[2] != 0) {
+        return 0;
     }
 
-    // up to 16 heads (the rows of the matrix products); below 8 heads the padded rows cost more than the shared reads save
-    if (q->ne[2] % k->ne[2] != 0 || q->ne[2]/k->ne[2] < 8 || q->ne[2]/k->ne[2] > 16) {
-        return false;
+    // the threadgroups have 16 rows: (query row, head) pairs
+    const int64_t n_gqa = q->ne[2]/k->ne[2];
+
+    int64_t nh = 0;
+    for (int64_t d = 1; d <= n_gqa && d*q->ne[1] <= 16; ++d) {
+        if (n_gqa % d == 0) {
+            nh = d;
+        }
+    }
+
+    // with few used rows, the padded rows cost more than the shared reads save
+    // (measured on M5 Max: slower at 4 used rows, and at 8 used rows when there are less than 8 heads per KV head)
+    if (nh*q->ne[1] < (n_gqa >= 8 ? 8 : 12)) {
+        return 0;
     }
 
     // the mask is broadcast over the heads
     if (mask && mask->ne[2] != 1) {
-        return false;
+        return 0;
     }
 
     // whole chunks of 32 cache rows
     if (k->ne[1] % 32 != 0) {
-        return false;
+        return 0;
     }
 
     switch (k->type) {
@@ -3382,10 +3395,14 @@ static bool ggml_metal_op_flash_attn_ext_use_vec_gqa(const ggml_tensor * op) {
         case GGML_TYPE_Q8_0:
             break;
         default:
-            return false;
+            return 0;
     }
 
-    return k->nb[0] == ggml_type_size(k->type) && v->nb[0] == ggml_type_size(v->type);
+    if (k->nb[0] != ggml_type_size(k->type) || v->nb[0] != ggml_type_size(v->type)) {
+        return 0;
+    }
+
+    return nh;
 }
 
 static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool has_tensor) {
@@ -4501,11 +4518,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.n_kv_max_padded =*/ n_kv_max_padded,
         };
 
-        if (ggml_metal_op_flash_attn_ext_use_vec_gqa(op)) {
+        if (const int nh_gqa = ggml_metal_op_flash_attn_ext_vec_gqa_nh(op); nh_gqa > 0) {
             GGML_ASSERT(kv_type == op->src[1]->type && !has_kvpad);
             GGML_ASSERT(nwg > 1); // the results of the workgroups are always reduced
 
-            auto pipeline_gqa = ggml_metal_library_get_pipeline_flash_attn_ext_vec_gqa(lib, op, has_mask, nwg, kv_type);
+            auto pipeline_gqa = ggml_metal_library_get_pipeline_flash_attn_ext_vec_gqa(lib, op, has_mask, nh_gqa, nwg, kv_type);
 
             // queries (16 rows) and K/V chunks of 32 rows (half), scores (float), 2 diagonal 8x8 row scales (float)
             const size_t smem_gqa = GGML_PAD((16 + 32)*ne00*sizeof(ggml_fp16_t) + 32*ne20*sizeof(ggml_fp16_t) + 16*32*sizeof(float) + 2*64*sizeof(float), 16);
@@ -4524,7 +4541,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_src0, 8);
 
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem_gqa, 0);
-            ggml_metal_encoder_dispatch_threadgroups(enc, 1, ne12, ne03*nwg, 32, 4, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, 1, ne02/nh_gqa, ne03*nwg, 32, 4, 1);
 
             ggml_metal_op_concurrency_reset(ctx);
 
