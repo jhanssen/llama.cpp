@@ -257,7 +257,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         bool    has_mask,
         int32_t nh,
         int32_t nwg,
-        enum ggml_type kv_type);
+        enum ggml_type kv_type,
+        bool    use_tensor);
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_reduce(
         ggml_metal_library_t lib,

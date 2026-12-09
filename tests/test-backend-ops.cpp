@@ -16558,10 +16558,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
 
     // GQA 12 (96 query heads, 8 KV heads): decode, speculative decoding, prefill
-    for (int kv : { 4096, 16384 }) {
+    for (int kv : { 256, 512, 1024, 2048, 4096, 16384, 32768, 65536 }) {
         for (int nb : { 1, 4, 512 }) {
             for (ggml_type t : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
                 test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {12, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, t, t));
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {12, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 2, 1, 3}));
             }
         }
     }

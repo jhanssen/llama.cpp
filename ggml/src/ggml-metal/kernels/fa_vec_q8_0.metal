@@ -96,3 +96,9 @@ template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk576_dv512_q4_ne4")]] kern
 typedef decltype(kernel_flash_attn_ext_vec_gqa<half4, 1, dequantize_f16_t4, half4, 1, dequantize_f16_t4, 128, 128>) flash_attn_ext_vec_gqa_t;
 
 template [[host_name("kernel_flash_attn_ext_vec_gqa_q8_0_dk128_dv128")]] kernel flash_attn_ext_vec_gqa_t kernel_flash_attn_ext_vec_gqa<block_q8_0, 8, dequantize_q8_0_t4, block_q8_0, 8, dequantize_q8_0_t4, 128, 128>;
+
+#ifdef GGML_METAL_HAS_TENSOR
+typedef decltype(kernel_flash_attn_ext_vec_gqa_tensor<half4, 1, dequantize_f16_t4, half4, 1, dequantize_f16_t4, 128, 128>) flash_attn_ext_vec_gqa_tensor_t;
+
+template [[host_name("kernel_flash_attn_ext_vec_gqa_tensor_q8_0_dk128_dv128")]] kernel flash_attn_ext_vec_gqa_tensor_t kernel_flash_attn_ext_vec_gqa_tensor<block_q8_0, 8, dequantize_q8_0_t4, block_q8_0, 8, dequantize_q8_0_t4, 128, 128>;
+#endif

@@ -2191,13 +2191,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         bool    has_mask,
         int32_t nh,
         int32_t nwg,
-        enum ggml_type kv_type) {
+        enum ggml_type kv_type,
+        bool    use_tensor) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     char base[256];
     char name[256];
 
-    snprintf(base, 256, "kernel_flash_attn_ext_vec_gqa_%s_dk%d_dv%d", ggml_type_name(kv_type), (int) op->src[1]->ne[0], (int) op->src[2]->ne[0]);
+    snprintf(base, 256, "kernel_flash_attn_ext_vec_gqa%s_%s_dk%d_dv%d", use_tensor ? "_tensor" : "", ggml_type_name(kv_type), (int) op->src[1]->ne[0], (int) op->src[2]->ne[0]);
     snprintf(name, 256, "%s_mask=%d_nh=%d_nwg=%d", base, has_mask, nh, nwg);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);

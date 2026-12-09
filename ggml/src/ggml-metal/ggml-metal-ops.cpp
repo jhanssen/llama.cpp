@@ -4522,10 +4522,17 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             GGML_ASSERT(kv_type == op->src[1]->type && !has_kvpad);
             GGML_ASSERT(nwg > 1); // the results of the workgroups are always reduced
 
-            auto pipeline_gqa = ggml_metal_library_get_pipeline_flash_attn_ext_vec_gqa(lib, op, has_mask, nh_gqa, nwg, kv_type);
+            // tensor units: below 2K cache rows the simdgroup kernel is as fast
+            const bool use_tensor_gqa = props_dev->has_tensor && ne00 == 128 && ne20 == 128 && ne11_attn >= 2048 &&
+                (kv_type == GGML_TYPE_F16 || kv_type == GGML_TYPE_Q8_0);
 
-            // queries (16 rows) and K/V chunks of 32 rows (half), scores (float), 2 diagonal 8x8 row scales (float)
-            const size_t smem_gqa = GGML_PAD((16 + 32)*ne00*sizeof(ggml_fp16_t) + 32*ne20*sizeof(ggml_fp16_t) + 16*32*sizeof(float) + 2*64*sizeof(float), 16);
+            auto pipeline_gqa = ggml_metal_library_get_pipeline_flash_attn_ext_vec_gqa(lib, op, has_mask, nh_gqa, nwg, kv_type, use_tensor_gqa);
+
+            const size_t smem_gqa = use_tensor_gqa
+                // queries (16 rows) and K/V chunks of 32 rows (half), scores (float), probabilities (half), row scales (float), rescale flag
+                ? GGML_PAD(16*ne00*sizeof(ggml_fp16_t) + 32*(ne00 + ne20)*sizeof(ggml_fp16_t) + 16*32*sizeof(float) + 16*32*sizeof(ggml_fp16_t) + 16*sizeof(float) + sizeof(int32_t), 16)
+                // queries (16 rows) and K/V chunks of 32 rows (half), scores (float), 2 diagonal 8x8 row scales (float), rescale flags
+                : GGML_PAD((16 + 32)*ne00*sizeof(ggml_fp16_t) + 32*ne20*sizeof(ggml_fp16_t) + 16*32*sizeof(float) + 2*64*sizeof(float) + 4*sizeof(int32_t), 16);
 
             GGML_ASSERT(smem_gqa <= props_dev->max_theadgroup_memory_size);
 
